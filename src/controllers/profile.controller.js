@@ -2,26 +2,15 @@ import { pool } from "../db/index.js";
 import { emitToAdmins, emitToUser } from "../socket.js";
 import { notifyAdmins, notifyUserT } from "../services/notification.service.js";
 import { MATCH_TTL_HOURS } from "../services/matchConfig.js";
-import {
-  createPhotoUploadTarget,
-  isOwnPhotoUrl,
-  moveUserPhotosToDeleted,
-} from "../services/storage.service.js";
+import { createPhotoUploadTarget, isOwnPhotoUrl, moveUserPhotosToDeleted } from "../services/storage.service.js";
 
 const MAX_PHOTOS = 6;
 // ველები, რომლებიც pending_changes-ში {old,new} სახით ინახება
-const DRAFT_FIELDS = [
-  "full_name",
-  "age",
-  "birth_date",
-  "bio",
-  "city",
-  "gender",
-  "looking_for",
-  "search_radius",
-  "min_age",
-  "max_age",
-];
+const DRAFT_FIELDS = ["full_name", "age", "birth_date", "bio", "city", "gender"];
+// ძებნის ფილტრები მოდერაციას არ საჭიროებს: ინახება მაშინვე და მოქმედებს დაუყოვნებლივ
+const FILTER_FIELDS = ["looking_for", "search_radius", "min_age", "max_age"];
+// ასაკი ყოველთვის დაბადების თარიღიდან ითვლება (birth_date-ის არარსებობისას ინახება age ველი)
+const AGE_SQL = `COALESCE(DATE_PART('year', AGE(CURRENT_DATE, u.birth_date))::int, u.age)`;
 const MAX_MESSAGE_LENGTH = 2000;
 const REPORT_REASON_MAX = 100;
 const REPORT_DETAILS_MAX = 1000;
@@ -115,28 +104,20 @@ const sanitizeProfileInput = (body, userId, knownPhotoUrls = new Set()) => {
     }
     fields.max_age = maxAge;
   }
-  if (
-    fields.min_age !== undefined &&
-    fields.max_age !== undefined &&
-    fields.min_age > fields.max_age
-  ) {
+  if (fields.min_age !== undefined && fields.max_age !== undefined && fields.min_age > fields.max_age) {
     return { error: "მინიმალური ასაკი მაქსიმალურზე დიდია" };
   }
 
   let photos;
   if (body.photos !== undefined) {
-    if (!Array.isArray(body.photos))
-      return { error: "ფოტოების ფორმატი არასწორია" };
+    if (!Array.isArray(body.photos)) return { error: "ფოტოების ფორმატი არასწორია" };
     if (body.photos.length > MAX_PHOTOS) {
       return { error: `მაქსიმუმ ${MAX_PHOTOS} ფოტოა დაშვებული` };
     }
     photos = [];
     for (let i = 0; i < body.photos.length; i++) {
       const p = body.photos[i];
-      if (
-        !p ||
-        !(isOwnPhotoUrl(p.image_url, userId) || knownPhotoUrls.has(p.image_url))
-      ) {
+      if (!p || !(isOwnPhotoUrl(p.image_url, userId) || knownPhotoUrls.has(p.image_url))) {
         console.warn("PHOTO URL REJECTED:", {
           userId,
           url: String(p?.image_url).slice(0, 300),
@@ -161,9 +142,7 @@ export const createPhotoUploadUrl = async (req, res) => {
   try {
     const ext = PHOTO_TYPES[req.body?.contentType];
     if (!ext) {
-      return res
-        .status(400)
-        .json({ message: "ფოტოს ფორმატი არასწორია (JPEG, PNG ან WebP)" });
+      return res.status(400).json({ message: "ფოტოს ფორმატი არასწორია (JPEG, PNG ან WebP)" });
     }
     const index = Number(req.body?.index);
     if (!Number.isInteger(index) || index < 0 || index >= MAX_PHOTOS) {
@@ -196,10 +175,7 @@ export const updateLocation = async (req, res) => {
       return res.status(400).json({ error: "კოორდინატები არასწორია" });
     }
 
-    await pool.query(
-      "UPDATE users SET latitude = $1, longitude = $2 WHERE id = $3",
-      [latitude, longitude, userId],
-    );
+    await pool.query("UPDATE users SET latitude = $1, longitude = $2 WHERE id = $3", [latitude, longitude, userId]);
     res.json({ success: true });
   } catch (err) {
     console.error("UPDATE LOCATION ERROR:", err);
@@ -230,10 +206,7 @@ const loadKnownPhotoUrls = async (userId) => {
 };
 
 export const updateProfile = async (req, res) => {
-  const known =
-    req.body?.photos !== undefined
-      ? await loadKnownPhotoUrls(req.user.id)
-      : new Set();
+  const known = req.body?.photos !== undefined ? await loadKnownPhotoUrls(req.user.id) : new Set();
   const parsed = sanitizeProfileInput(req.body || {}, req.user.id, known);
   if (parsed.error) {
     return res.status(400).json({ success: false, message: parsed.error });
@@ -264,31 +237,37 @@ export const updateProfile = async (req, res) => {
       }
 
       if (photos) {
-        const oldRes = await client.query(
-          "SELECT image_url FROM photos WHERE user_id = $1",
-          [userId],
-        );
+        const oldRes = await client.query("SELECT image_url FROM photos WHERE user_id = $1", [userId]);
         const keep = new Set(photos.map((p) => p.image_url));
-        removedUrls = oldRes.rows
-          .map((r) => r.image_url)
-          .filter((u) => !keep.has(u));
+        removedUrls = oldRes.rows.map((r) => r.image_url).filter((u) => !keep.has(u));
         await client.query("DELETE FROM photos WHERE user_id = $1", [userId]);
         for (const p of photos) {
-          await client.query(
-            "INSERT INTO photos (user_id, image_url, position, is_main) VALUES ($1, $2, $3, $4)",
-            [userId, p.image_url, p.position, p.is_main],
-          );
+          await client.query("INSERT INTO photos (user_id, image_url, position, is_main) VALUES ($1, $2, $3, $4)", [
+            userId,
+            p.image_url,
+            p.position,
+            p.is_main,
+          ]);
         }
       }
 
-      const me = await client.query("SELECT * FROM users WHERE id = $1", [
-        userId,
-      ]);
+      const me = await client.query("SELECT * FROM users WHERE id = $1", [userId]);
       await client.query("COMMIT");
       await moveUserPhotosToDeleted(userId, removedUrls);
       const { password_hash, ...safe } = me.rows[0];
       return res.status(200).json({ success: true, data: safe });
     }
+
+    // ფილტრის ველები (სქესი, რადიუსი, ასაკი) პირდაპირ ინახება, მოდერაციის გარეშე
+    const filterKeys = Object.keys(fields).filter((k) => FILTER_FIELDS.includes(k));
+    if (filterKeys.length > 0) {
+      const sets = filterKeys.map((k, i) => `${k} = $${i + 1}`);
+      await client.query(`UPDATE users SET ${sets.join(", ")} WHERE id = $${filterKeys.length + 1}`, [
+        ...filterKeys.map((k) => fields[k]),
+        userId,
+      ]);
+    }
+    const draftFields = Object.fromEntries(Object.entries(fields).filter(([k]) => !FILTER_FIELDS.includes(k)));
 
     const currentUserRes = await client.query(
       "SELECT full_name, age, birth_date, bio, city, gender, looking_for, search_radius, min_age, max_age, pending_changes, status FROM users WHERE id = $1 FOR UPDATE",
@@ -307,13 +286,13 @@ export const updateProfile = async (req, res) => {
     }));
 
     const changes = {};
-    for (const key of Object.keys(fields)) {
+    for (const key of Object.keys(draftFields)) {
       let oldVal = currentUser[key];
       if (key === "birth_date" && oldVal instanceof Date) {
         oldVal = oldVal.toISOString().slice(0, 10);
       }
-      if (String(fields[key]) !== String(oldVal ?? "")) {
-        changes[key] = { old: currentUser[key] ?? null, new: fields[key] };
+      if (String(draftFields[key]) !== String(oldVal ?? "")) {
+        changes[key] = { old: currentUser[key] ?? null, new: draftFields[key] };
       }
     }
 
@@ -323,8 +302,7 @@ export const updateProfile = async (req, res) => {
       }
     }
 
-    const pendingJson =
-      Object.keys(changes).length > 0 ? JSON.stringify(changes) : null;
+    const pendingJson = Object.keys(changes).length > 0 ? JSON.stringify(changes) : null;
 
     // დამტკიცებული მომხმარებელი ცვლილების გარეშე "შენახვას" აჭერს: სტატუსს არ ვეხებით,
     // რომ ტყუილად არ დაიმალოს პროფილი და ადმინთან არ გაჩნდეს ცარიელი განაცხადი.
@@ -352,9 +330,7 @@ export const updateProfile = async (req, res) => {
     await client.query("COMMIT");
 
     // წინა (ჯერ დაუდასტურებელი) განაცხადის ფოტოები, რომლებიც აღარ გვჭირდება
-    const prevPendingUrls = (
-      currentUser.pending_changes?.photos?.new || []
-    ).map((p) => p?.image_url);
+    const prevPendingUrls = (currentUser.pending_changes?.photos?.new || []).map((p) => p?.image_url);
     const stillNeeded = new Set([
       ...currentPhotos.map((p) => p.image_url),
       ...(changes.photos?.new || []).map((p) => p.image_url),
@@ -380,9 +356,7 @@ export const updateProfile = async (req, res) => {
   } catch (error) {
     await client.query("ROLLBACK").catch(() => {});
     console.error("Update Profile Error:", error);
-    res
-      .status(500)
-      .json({ success: false, message: "პროფილის განახლება ვერ მოხერხდა" });
+    res.status(500).json({ success: false, message: "პროფილის განახლება ვერ მოხერხდა" });
   } finally {
     client.release();
   }
@@ -413,10 +387,7 @@ export const getMe = async (req, res) => {
     // (წითელი ჩარჩოებით), ამიტომ მხოლოდ ხარვეზიანი ნაწილის შეცვლა სჭირდება.
     let isDraft = false;
     if (user.status === "rejected") {
-      const draftRes = await pool.query(
-        "SELECT pending_changes FROM users WHERE id = $1",
-        [userId],
-      );
+      const draftRes = await pool.query("SELECT pending_changes FROM users WHERE id = $1", [userId]);
       let changes = draftRes.rows[0]?.pending_changes;
       if (typeof changes === "string") {
         try {
@@ -427,8 +398,7 @@ export const getMe = async (req, res) => {
       }
       if (changes && typeof changes === "object") {
         for (const f of DRAFT_FIELDS) {
-          if (changes[f] && changes[f].new !== undefined)
-            user[f] = changes[f].new;
+          if (changes[f] && changes[f].new !== undefined) user[f] = changes[f].new;
         }
         const draftPhotos = changes.photos?.new;
         if (Array.isArray(draftPhotos) && draftPhotos.length > 0) {
@@ -476,13 +446,12 @@ export const getDiscovery = async (req, res) => {
     const offset = Math.max(parseInt(req.query.offset) || 0, 0);
 
     const meResult = await pool.query(
-      "SELECT latitude, longitude, search_radius, min_age, max_age, looking_for FROM users WHERE id = $1",
+      "SELECT latitude, longitude, search_radius, min_age, max_age, looking_for, gender FROM users WHERE id = $1",
       [userId],
     );
     const me = meResult.rows[0];
 
-    if (!me || me.latitude === null || me.longitude === null)
-      return res.json([]);
+    if (!me || me.latitude === null || me.longitude === null) return res.json([]);
 
     const radius = Number(me.search_radius) || 50;
     const minAge = me.min_age ?? 18;
@@ -491,7 +460,7 @@ export const getDiscovery = async (req, res) => {
 
     const discoveryResult = await pool.query(
       `WITH filtered_users AS (
-          SELECT u.id, u.full_name, u.age, u.city, u.bio, u.interests,
+          SELECT u.id, u.full_name, ${AGE_SQL} AS age, u.city, u.bio, u.interests,
             (6371 * acos(
                 LEAST(1, GREATEST(-1,
                   cos(radians($2::float8)) * cos(radians(u.latitude::float8)) * cos(radians(u.longitude::float8) - radians($3::float8))
@@ -500,8 +469,9 @@ export const getDiscovery = async (req, res) => {
             )) AS distance
           FROM users u
           WHERE u.id != $1
-          AND u.age BETWEEN $5 AND $6
+          AND ${AGE_SQL} BETWEEN $5 AND $6
           AND ($7 = 'both' OR u.gender = $7)
+          AND ($10::text IS NULL OR u.looking_for = 'both' OR u.looking_for = $10)
           AND u.status = 'approved'
           AND COALESCE(u.is_banned, false) = false
           AND u.latitude IS NOT NULL
@@ -523,17 +493,7 @@ export const getDiscovery = async (req, res) => {
       GROUP BY f.id, f.full_name, f.age, f.city, f.bio, f.interests, f.distance
       ORDER BY f.distance ASC, f.id ASC
       LIMIT $8 OFFSET $9`,
-      [
-        userId,
-        me.latitude,
-        me.longitude,
-        radius,
-        minAge,
-        maxAge,
-        lookingFor,
-        limit,
-        offset,
-      ],
+      [userId, me.latitude, me.longitude, radius, minAge, maxAge, lookingFor, limit, offset, me.gender || null],
     );
     res.json(discoveryResult.rows);
   } catch (err) {
@@ -583,8 +543,7 @@ export const getMatches = async (req, res) => {
 export const getChatMessages = async (req, res) => {
   try {
     const partnerId = toId(req.params.partnerId);
-    if (!partnerId)
-      return res.status(400).json({ error: "არასწორი მომხმარებელი" });
+    if (!partnerId) return res.status(400).json({ error: "არასწორი მომხმარებელი" });
 
     const limit = Math.min(Math.max(parseInt(req.query.limit) || 200, 1), 500);
     const messages = await pool.query(
@@ -606,8 +565,7 @@ export const sendMessage = async (req, res) => {
   try {
     const senderId = req.user.id;
     const receiverId = toId(req.body?.receiverId);
-    const content =
-      typeof req.body?.content === "string" ? req.body.content.trim() : "";
+    const content = typeof req.body?.content === "string" ? req.body.content.trim() : "";
 
     if (!receiverId || receiverId === senderId) {
       return res.status(400).json({ error: "არასწორი მიმღები" });
@@ -648,15 +606,10 @@ export const sendMessage = async (req, res) => {
     emitToUser(receiverId, "new_message", message);
     emitToUser(senderId, "new_message", message);
 
-    const senderRes = await pool.query(
-      "SELECT full_name, username FROM users WHERE id = $1",
-      [senderId],
-    );
-    const senderName =
-      senderRes.rows[0]?.full_name || senderRes.rows[0]?.username || "NiceWest";
+    const senderRes = await pool.query("SELECT full_name, username FROM users WHERE id = $1", [senderId]);
+    const senderName = senderRes.rows[0]?.full_name || senderRes.rows[0]?.username || "NiceWest";
 
-    const formattedContent =
-      content.length > 50 ? `${content.substring(0, 50)}...` : content;
+    const formattedContent = content.length > 50 ? `${content.substring(0, 50)}...` : content;
 
     notifyUserT(
       receiverId,
@@ -678,8 +631,7 @@ export const sendMessage = async (req, res) => {
 export const markAsRead = async (req, res) => {
   try {
     const partnerId = toId(req.params.partnerId);
-    if (!partnerId)
-      return res.status(400).json({ error: "არასწორი მომხმარებელი" });
+    if (!partnerId) return res.status(400).json({ error: "არასწორი მომხმარებელი" });
 
     await pool.query(
       "UPDATE messages SET is_read = TRUE WHERE sender_id = $1 AND receiver_id = $2 AND is_read = FALSE",
@@ -745,9 +697,7 @@ export const getUserProfile = async (req, res) => {
     });
   } catch (err) {
     console.error("GET_USER_PROFILE ERROR:", err);
-    res
-      .status(500)
-      .json({ error: "შეცდომა მომხმარებლის პროფილის წამოღებისას" });
+    res.status(500).json({ error: "შეცდომა მომხმარებლის პროფილის წამოღებისას" });
   }
 };
 
@@ -759,19 +709,13 @@ export const reportUser = async (req, res) => {
     const details = cleanText(req.body?.details, REPORT_DETAILS_MAX) || "";
 
     if (!reportedId || !reason) {
-      return res
-        .status(400)
-        .json({ error: "reportedUserId და reason აუცილებელია" });
+      return res.status(400).json({ error: "reportedUserId და reason აუცილებელია" });
     }
     if (reportedId === reporterId) {
-      return res
-        .status(400)
-        .json({ error: "საკუთარ თავზე რეპორტს ვერ გააგზავნით" });
+      return res.status(400).json({ error: "საკუთარ თავზე რეპორტს ვერ გააგზავნით" });
     }
 
-    const exists = await pool.query("SELECT 1 FROM users WHERE id = $1", [
-      reportedId,
-    ]);
+    const exists = await pool.query("SELECT 1 FROM users WHERE id = $1", [reportedId]);
     if (exists.rows.length === 0) {
       return res.status(404).json({ error: "მომხმარებელი ვერ მოიძებნა" });
     }
@@ -784,10 +728,12 @@ export const reportUser = async (req, res) => {
       [reporterId, reportedId],
     );
     if (dup.rows.length === 0) {
-      await pool.query(
-        "INSERT INTO reports (reporter_id, reported_id, reason, details) VALUES ($1, $2, $3, $4)",
-        [reporterId, reportedId, reason, details],
-      );
+      await pool.query("INSERT INTO reports (reporter_id, reported_id, reason, details) VALUES ($1, $2, $3, $4)", [
+        reporterId,
+        reportedId,
+        reason,
+        details,
+      ]);
     }
 
     res.json({ success: true, message: "რეპორტი წარმატებით გაიგზავნა" });
@@ -809,9 +755,7 @@ export const blockUser = async (req, res) => {
       return res.status(400).json({ error: "საკუთარ თავს ვერ დაბლოკავთ" });
     }
 
-    const exists = await pool.query("SELECT 1 FROM users WHERE id = $1", [
-      blockedId,
-    ]);
+    const exists = await pool.query("SELECT 1 FROM users WHERE id = $1", [blockedId]);
     if (exists.rows.length === 0) {
       return res.status(404).json({ error: "მომხმარებელი ვერ მოიძებნა" });
     }
@@ -839,17 +783,10 @@ export const blockUser = async (req, res) => {
 export const setLanguage = async (req, res) => {
   try {
     const raw = String(req.body?.language || "").toLowerCase();
-    const language = raw.startsWith("en")
-      ? "en"
-      : raw.startsWith("ka")
-        ? "ka"
-        : null;
+    const language = raw.startsWith("en") ? "en" : raw.startsWith("ka") ? "ka" : null;
     if (!language) return res.status(400).json({ error: "ენა არასწორია" });
 
-    await pool.query("UPDATE users SET language = $1 WHERE id = $2", [
-      language,
-      req.user.id,
-    ]);
+    await pool.query("UPDATE users SET language = $1 WHERE id = $2", [language, req.user.id]);
     res.json({ success: true, language });
   } catch (err) {
     console.error("SET LANGUAGE ERROR:", err);
