@@ -1,13 +1,7 @@
 import { pool } from "../db/index.js";
-import {
-  archiveRejectedPhotos,
-  moveUserPhotosToDeleted,
-} from "../services/storage.service.js";
-import {
-  notifyUserT,
-  sendExpoNotifications,
-} from "../services/notification.service.js";
-import { emitToAdmins } from "../socket.js";
+import { archiveRejectedPhotos, moveUserPhotosToDeleted } from "../services/storage.service.js";
+import { notifyUserT, sendExpoNotifications } from "../services/notification.service.js";
+import { emitToAdmins, emitToUser } from "../socket.js";
 import { REVIEW_LOCK_TTL_MINUTES } from "../services/matchConfig.js";
 
 const toId = (value) => {
@@ -33,7 +27,8 @@ export const getStats = async (req, res) => {
         COUNT(*) FILTER (WHERE status = 'rejected') AS rejected_users,
 
         -- მოლოდინის რეჟიმში (Pending)
-        COUNT(*) FILTER (WHERE status = 'pending') AS pending_users
+        -- ონბორდინგ-დაუსრულებელი ანგარიშები განსახილველად არ ითვლება
+        COUNT(*) FILTER (WHERE status = 'pending' AND onboarding_done = true) AS pending_users
       FROM users;
     `;
 
@@ -76,8 +71,7 @@ export const getStats = async (req, res) => {
 
 export const searchUsers = async (req, res) => {
   try {
-    const query =
-      typeof req.query.query === "string" ? req.query.query.trim() : "";
+    const query = typeof req.query.query === "string" ? req.query.query.trim() : "";
 
     if (!query || query.length < 2 || query.length > 60) {
       return res.status(200).json({ success: true, data: [] });
@@ -93,9 +87,7 @@ export const searchUsers = async (req, res) => {
       LIMIT 20
     `;
 
-    const result = await pool.query(searchQuery, [
-      `%${query.replace(/[\\%_]/g, "\\$&")}%`,
-    ]);
+    const result = await pool.query(searchQuery, [`%${query.replace(/[\\%_]/g, "\\$&")}%`]);
 
     return res.status(200).json({
       success: true,
@@ -113,7 +105,7 @@ export const getPendingUsers = async (req, res) => {
 
     const params = [];
     let query = `
-      SELECT u.id, u.username, u.email, u.full_name, u.bio, u.city, u.age, u.gender,
+      SELECT u.id, u.username, u.email, u.full_name, u.bio, u.age, u.gender,
              u.birth_date, u.status, u.pending_changes, u.rejection_reasons,
              u.review_locked_by,
              (u.review_locked_by IS NOT NULL
@@ -132,7 +124,7 @@ export const getPendingUsers = async (req, res) => {
              ) AS photos
       FROM users u
       LEFT JOIN photos p ON u.id = p.user_id
-      WHERE u.status = 'pending'
+      WHERE u.status = 'pending' AND u.onboarding_done = true
     `;
 
     // ტიპის ფილტრი (ყველა vs მოთხოვნები)
@@ -193,44 +185,23 @@ export const getPendingReports = async (req, res) => {
   }
 };
 
-const REJECTION_FLAGS = [
-  "photos",
-  "full_name",
-  "city",
-  "age",
-  "gender",
-  "looking_for",
-  "bio",
-];
+const REJECTION_FLAGS = ["photos", "full_name", "age", "gender", "looking_for", "bio"];
 const PHOTO_REASON_MAX = 60;
 
 const lockIsFresh = (lockedBy, lockedAt) =>
-  !!lockedBy &&
-  !!lockedAt &&
-  Date.now() - new Date(lockedAt).getTime() <
-    REVIEW_LOCK_TTL_MINUTES * 60 * 1000;
+  !!lockedBy && !!lockedAt && Date.now() - new Date(lockedAt).getTime() < REVIEW_LOCK_TTL_MINUTES * 60 * 1000;
 
 // ადმინი იკავებს განსახილველ მომხმარებელს. იგივე endpoint heartbeat-ადაც გამოიყენება (ვადას ახლებს).
 export const claimReview = async (req, res) => {
   try {
     const userId = toId(req.body?.userId);
     const adminId = req.user.id;
-    if (!userId)
-      return res
-        .status(400)
-        .json({ success: false, message: "userId is required" });
+    if (!userId) return res.status(400).json({ success: false, message: "userId is required" });
 
-    const prev = await pool.query(
-      "SELECT review_locked_by, review_locked_at FROM users WHERE id = $1",
-      [userId],
-    );
-    if (prev.rowCount === 0)
-      return res
-        .status(404)
-        .json({ success: false, message: "User not found" });
+    const prev = await pool.query("SELECT review_locked_by, review_locked_at FROM users WHERE id = $1", [userId]);
+    if (prev.rowCount === 0) return res.status(404).json({ success: false, message: "User not found" });
     const wasMine =
-      Number(prev.rows[0].review_locked_by) === adminId &&
-      lockIsFresh(adminId, prev.rows[0].review_locked_at);
+      Number(prev.rows[0].review_locked_by) === adminId && lockIsFresh(adminId, prev.rows[0].review_locked_at);
 
     const upd = await pool.query(
       `UPDATE users
@@ -282,10 +253,7 @@ export const claimReview = async (req, res) => {
 export const releaseReview = async (req, res) => {
   try {
     const userId = toId(req.body?.userId);
-    if (!userId)
-      return res
-        .status(400)
-        .json({ success: false, message: "userId is required" });
+    if (!userId) return res.status(400).json({ success: false, message: "userId is required" });
 
     const upd = await pool.query(
       `UPDATE users SET review_locked_by = NULL, review_locked_at = NULL
@@ -293,8 +261,7 @@ export const releaseReview = async (req, res) => {
        RETURNING id`,
       [userId, req.user.id],
     );
-    if (upd.rowCount > 0)
-      emitToAdmins("review_lock_changed", { userId, lockedBy: null });
+    if (upd.rowCount > 0) emitToAdmins("review_lock_changed", { userId, lockedBy: null });
 
     return res.status(200).json({ success: true });
   } catch (error) {
@@ -310,12 +277,7 @@ export const updateUserStatus = async (req, res) => {
     const rejectionReasons = req.body?.rejectionReasons;
     const adminId = req.user.id;
 
-    if (
-      !userId ||
-      !rejectionReasons ||
-      typeof rejectionReasons !== "object" ||
-      Array.isArray(rejectionReasons)
-    ) {
+    if (!userId || !rejectionReasons || typeof rejectionReasons !== "object" || Array.isArray(rejectionReasons)) {
       return res.status(400).json({
         success: false,
         message: "userId and rejectionReasons are required",
@@ -333,18 +295,13 @@ export const updateUserStatus = async (req, res) => {
     );
     if (userRes.rowCount === 0) {
       await client.query("ROLLBACK");
-      return res
-        .status(404)
-        .json({ success: false, message: "User not found" });
+      return res.status(404).json({ success: false, message: "User not found" });
     }
 
     const row = userRes.rows[0];
 
     // სხვა ადმინის მიერ დაკავებულ მომხმარებელს ვერ დავამუშავებთ
-    if (
-      lockIsFresh(row.review_locked_by, row.review_locked_at) &&
-      Number(row.review_locked_by) !== adminId
-    ) {
+    if (lockIsFresh(row.review_locked_by, row.review_locked_at) && Number(row.review_locked_by) !== adminId) {
       await client.query("ROLLBACK");
       return res.status(409).json({
         success: false,
@@ -355,40 +312,28 @@ export const updateUserStatus = async (req, res) => {
 
     // ახალი აპი გზავნის pendingVersion-ს: თუ განხილვისას მომხმარებელმა პროფილი შეცვალა, ძველ მონაცემებზე არ ვადასტურებთ
     if (req.body?.pendingVersion !== undefined) {
-      if (
-        row.status !== "pending" ||
-        String(req.body.pendingVersion) !== row.pending_version
-      ) {
+      if (row.status !== "pending" || String(req.body.pendingVersion) !== row.pending_version) {
         await client.query("ROLLBACK");
         return res.status(409).json({
           success: false,
           code: "STALE",
-          message:
-            "მომხმარებელმა ინფორმაცია შეცვალა ან უკვე განხილულია. გახსენით თავიდან.",
+          message: "მომხმარებელმა ინფორმაცია შეცვალა ან უკვე განხილულია. გახსენით თავიდან.",
         });
       }
     }
 
     const pendingChanges = row.pending_changes;
-    const liveRes = await client.query(
-      "SELECT image_url FROM photos WHERE user_id = $1",
-      [userId],
-    );
+    const liveRes = await client.query("SELECT image_url FROM photos WHERE user_id = $1", [userId]);
     const liveUrls = liveRes.rows.map((r) => r.image_url);
-    const pendingNewUrls = (pendingChanges?.photos?.new || [])
-      .map((p) => p?.image_url)
-      .filter(Boolean);
+    const pendingNewUrls = (pendingChanges?.photos?.new || []).map((p) => p?.image_url).filter(Boolean);
 
     // უარყოფილი ველები: მხოლოდ ცნობილი ველები, true/false
     const cleanReasons = {};
-    for (const k of REJECTION_FLAGS)
-      cleanReasons[k] = rejectionReasons[k] === true;
+    for (const k of REJECTION_FLAGS) cleanReasons[k] = rejectionReasons[k] === true;
 
     // კონკრეტული ფოტოების უარყოფა: მხოლოდ ამ მომხმარებლის (ძველი ან მოლოდინში მყოფი) ფოტოები
     const allowedUrls = new Set([...liveUrls, ...pendingNewUrls]);
-    const rawRejected = Array.isArray(req.body?.rejectedPhotos)
-      ? req.body.rejectedPhotos
-      : [];
+    const rawRejected = Array.isArray(req.body?.rejectedPhotos) ? req.body.rejectedPhotos : [];
     const rejectedPhotos = [];
     for (const item of rawRejected) {
       const url = typeof item === "string" ? item : item?.url;
@@ -402,9 +347,7 @@ export const updateUserStatus = async (req, res) => {
     }
     if (rejectedPhotos.length > 0) cleanReasons.photos = true;
 
-    const hasRejections = Object.values(cleanReasons).some(
-      (value) => value === true,
-    );
+    const hasRejections = Object.values(cleanReasons).some((value) => value === true);
     const finalStatus = hasRejections ? "rejected" : "approved";
     const reasonsJson = JSON.stringify({
       ...cleanReasons,
@@ -424,7 +367,6 @@ export const updateUserStatus = async (req, res) => {
         "age",
         "birth_date",
         "bio",
-        "city",
         "gender",
         "looking_for",
         "search_radius",
@@ -455,10 +397,12 @@ export const updateUserStatus = async (req, res) => {
           const photo = newPhotos[i];
           if (photo && photo.image_url) {
             const photoPos = photo.position !== undefined ? photo.position : i;
-            await client.query(
-              "INSERT INTO photos (user_id, image_url, position, is_main) VALUES ($1, $2, $3, $4)",
-              [userId, photo.image_url, photoPos, photoPos === 0],
-            );
+            await client.query("INSERT INTO photos (user_id, image_url, position, is_main) VALUES ($1, $2, $3, $4)", [
+              userId,
+              photo.image_url,
+              photoPos,
+              photoPos === 0,
+            ]);
           }
         }
       }
@@ -478,12 +422,7 @@ export const updateUserStatus = async (req, res) => {
       WHERE id = $4 
       RETURNING id, status, rejection_reasons, reviewed_by, reviewed_at
     `;
-    const result = await client.query(updateStatusQuery, [
-      finalStatus,
-      reasonsJson,
-      adminId,
-      userId,
-    ]);
+    const result = await client.query(updateStatusQuery, [finalStatus, reasonsJson, adminId, userId]);
 
     await client.query("COMMIT");
 
@@ -502,6 +441,9 @@ export const updateUserStatus = async (req, res) => {
       lockedBy: null,
       resolved: true,
     });
+
+    // აპი ღია რომ აქვს, "განხილვის" ეკრანი ამ მოვლენით მაშინვე გადადის შემდეგ ეკრანზე
+    emitToUser(userId, "profile_status_changed", { status: finalStatus });
 
     // ნოთიფიკაცია (მომხმარებლის ენაზე)
     if (finalStatus === "approved") {
@@ -551,17 +493,11 @@ export const resolveReport = async (req, res) => {
   try {
     const reportId = toId(req.body?.reportId);
     if (!reportId) {
-      return res
-        .status(400)
-        .json({ success: false, message: "reportId is required" });
+      return res.status(400).json({ success: false, message: "reportId is required" });
     }
 
-    await pool.query("UPDATE reports SET status = 'resolved' WHERE id = $1", [
-      reportId,
-    ]);
-    res
-      .status(200)
-      .json({ success: true, message: "Report resolved successfully" });
+    await pool.query("UPDATE reports SET status = 'resolved' WHERE id = $1", [reportId]);
+    res.status(200).json({ success: true, message: "Report resolved successfully" });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
   }
@@ -571,17 +507,12 @@ export const banUserByAdmin = async (req, res) => {
   const client = await pool.connect();
   try {
     const userId = toId(req.body?.userId);
-    const reason =
-      typeof req.body?.reason === "string" ? req.body.reason.slice(0, 300) : "";
+    const reason = typeof req.body?.reason === "string" ? req.body.reason.slice(0, 300) : "";
     if (!userId) {
-      return res
-        .status(400)
-        .json({ success: false, message: "userId is required" });
+      return res.status(400).json({ success: false, message: "userId is required" });
     }
     if (userId === req.user.id) {
-      return res
-        .status(400)
-        .json({ success: false, message: "საკუთარ თავს ვერ დაბლოკავ" });
+      return res.status(400).json({ success: false, message: "საკუთარ თავს ვერ დაბლოკავ" });
     }
 
     await client.query("BEGIN");
@@ -599,13 +530,8 @@ export const banUserByAdmin = async (req, res) => {
       });
     }
     // ძველი სესიები უქმდება
-    await client.query("DELETE FROM user_refresh_tokens WHERE user_id = $1", [
-      userId,
-    ]);
-    await client.query(
-      "UPDATE reports SET status = 'resolved' WHERE reported_id = $1",
-      [userId],
-    );
+    await client.query("DELETE FROM user_refresh_tokens WHERE user_id = $1", [userId]);
+    await client.query("UPDATE reports SET status = 'resolved' WHERE reported_id = $1", [userId]);
 
     // 2. მომხმარებლის მოწყობილობის მონაცემების წამოღება
     const deviceRes = await client.query(
@@ -625,19 +551,11 @@ export const banUserByAdmin = async (req, res) => {
            SET push_token = EXCLUDED.push_token,
                ip_address = EXCLUDED.ip_address,
                reason = EXCLUDED.reason`,
-          [
-            device_uuid || null,
-            push_token || null,
-            registration_ip || null,
-            reason || `Banned user ID: ${userId}`,
-          ],
+          [device_uuid || null, push_token || null, registration_ip || null, reason || `Banned user ID: ${userId}`],
         );
       }
     }
-    await client.query(
-      "UPDATE user_devices SET push_token = NULL WHERE user_id = $1",
-      [userId],
-    );
+    await client.query("UPDATE user_devices SET push_token = NULL WHERE user_id = $1", [userId]);
 
     await client.query("COMMIT");
 
@@ -692,9 +610,7 @@ export const sendPushNotification = async (req, res) => {
     const { title, body, userIds, sendToAll } = req.body;
 
     if (!title || !body) {
-      return res
-        .status(400)
-        .json({ success: false, message: "title and body are required" });
+      return res.status(400).json({ success: false, message: "title and body are required" });
     }
 
     const hasTargets = Array.isArray(userIds) && userIds.length > 0;
@@ -729,11 +645,7 @@ export const sendPushNotification = async (req, res) => {
 
     // Expo აქცეპტებს მაქსიმუმ 100 შეტყობინებას ერთ მოთხოვნაში
     for (let i = 0; i < tokens.length; i += 100) {
-      await sendExpoNotifications(
-        tokens.slice(i, i + 100),
-        String(title).slice(0, 100),
-        String(body).slice(0, 300),
-      );
+      await sendExpoNotifications(tokens.slice(i, i + 100), String(title).slice(0, 100), String(body).slice(0, 300));
     }
 
     res.status(200).json({

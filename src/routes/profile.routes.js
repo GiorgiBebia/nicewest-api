@@ -1,6 +1,8 @@
 import express from "express";
 import {
   updateProfile,
+  completeOnboarding,
+  checkUsername,
   getMe,
   getDiscovery,
   getMatches,
@@ -15,15 +17,14 @@ import {
   setLanguage,
 } from "../controllers/profile.controller.js";
 import { authMiddleware } from "../middleware/auth.middleware.js";
-import {
-  messageLimiter,
-  uploadLimiter,
-} from "../middleware/rateLimit.middleware.js";
+import { messageLimiter, uploadLimiter, usernameCheckLimiter } from "../middleware/rateLimit.middleware.js";
 
 const router = express.Router();
 
 router.get("/me", authMiddleware, getMe);
 router.post("/update", authMiddleware, updateProfile);
+router.post("/onboarding", authMiddleware, completeOnboarding);
+router.get("/check-username", authMiddleware, usernameCheckLimiter, checkUsername);
 router.post("/upload-url", authMiddleware, uploadLimiter, createPhotoUploadUrl);
 router.post("/location", authMiddleware, updateLocation);
 router.put("/language", authMiddleware, setLanguage);

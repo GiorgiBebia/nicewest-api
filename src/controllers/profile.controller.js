@@ -5,8 +5,14 @@ import { MATCH_TTL_HOURS } from "../services/matchConfig.js";
 import { createPhotoUploadTarget, isOwnPhotoUrl, moveUserPhotosToDeleted } from "../services/storage.service.js";
 
 const MAX_PHOTOS = 6;
+const MIN_PHOTOS = 3;
+// ახალი username-ის ფორმატი: 3-30 სიმბოლო (ასოები, ციფრები, _ და .)
+const USERNAME_REGEX = /^[\p{L}\p{N}_.]{3,30}$/u;
+// სისტემის მიერ გაცემული დროებითი username-ის ფორმატი (user_ + 10 hex). მისი არჩევა აკრძალულია,
+// რომ რეალური და დროებითი სახელები არ აერიოს.
+const TEMP_USERNAME_REGEX = /^user_[0-9a-f]{10}$/i;
 // ველები, რომლებიც pending_changes-ში {old,new} სახით ინახება
-const DRAFT_FIELDS = ["full_name", "age", "birth_date", "bio", "city", "gender"];
+const DRAFT_FIELDS = ["full_name", "age", "birth_date", "bio", "gender"];
 // ძებნის ფილტრები მოდერაციას არ საჭიროებს: ინახება მაშინვე და მოქმედებს დაუყოვნებლივ
 const FILTER_FIELDS = ["looking_for", "search_radius", "min_age", "max_age"];
 // ასაკი ყოველთვის დაბადების თარიღიდან ითვლება (birth_date-ის არარსებობისას ინახება age ველი)
@@ -63,9 +69,6 @@ const sanitizeProfileInput = (body, userId, knownPhotoUrls = new Set()) => {
   const bio = cleanText(body.bio, 500);
   if (bio !== undefined) fields.bio = bio;
 
-  const city = cleanText(body.city, 80);
-  if (city !== undefined) fields.city = city;
-
   if (body.gender !== undefined) {
     const g = String(body.gender).toLowerCase();
     if (!["male", "female"].includes(g)) return { error: "სქესი არასწორია" };
@@ -113,6 +116,9 @@ const sanitizeProfileInput = (body, userId, knownPhotoUrls = new Set()) => {
     if (!Array.isArray(body.photos)) return { error: "ფოტოების ფორმატი არასწორია" };
     if (body.photos.length > MAX_PHOTOS) {
       return { error: `მაქსიმუმ ${MAX_PHOTOS} ფოტოა დაშვებული` };
+    }
+    if (body.photos.length < MIN_PHOTOS) {
+      return { error: `მინიმუმ ${MIN_PHOTOS} ფოტო აუცილებელია` };
     }
     photos = [];
     for (let i = 0; i < body.photos.length; i++) {
@@ -270,7 +276,7 @@ export const updateProfile = async (req, res) => {
     const draftFields = Object.fromEntries(Object.entries(fields).filter(([k]) => !FILTER_FIELDS.includes(k)));
 
     const currentUserRes = await client.query(
-      "SELECT full_name, age, birth_date, bio, city, gender, looking_for, search_radius, min_age, max_age, pending_changes, status FROM users WHERE id = $1 FOR UPDATE",
+      "SELECT full_name, age, birth_date, bio, gender, looking_for, search_radius, min_age, max_age, pending_changes, status FROM users WHERE id = $1 FOR UPDATE",
       [userId],
     );
     const currentUser = currentUserRes.rows[0] || {};
@@ -308,7 +314,7 @@ export const updateProfile = async (req, res) => {
     // რომ ტყუილად არ დაიმალოს პროფილი და ადმინთან არ გაჩნდეს ცარიელი განაცხადი.
     if (!pendingJson && currentUser.status === "approved") {
       const same = await client.query(
-        `SELECT id, username, email, full_name, bio, gender, looking_for, city, age, birth_date, search_radius, min_age, max_age, status, is_admin
+        `SELECT id, username, email, full_name, bio, gender, looking_for, age, birth_date, search_radius, min_age, max_age, status, is_admin
          FROM users WHERE id = $1`,
         [userId],
       );
@@ -324,7 +330,7 @@ export const updateProfile = async (req, res) => {
            review_locked_by = NULL,
            review_locked_at = NULL
        WHERE id = $2
-       RETURNING id, username, email, full_name, bio, gender, looking_for, city, age, birth_date, search_radius, min_age, max_age, status, is_admin`,
+       RETURNING id, username, email, full_name, bio, gender, looking_for, age, birth_date, search_radius, min_age, max_age, status, is_admin`,
       [pendingJson, userId],
     );
     await client.query("COMMIT");
@@ -362,12 +368,193 @@ export const updateProfile = async (req, res) => {
   }
 };
 
+const USERNAME_FORMAT_MESSAGE = "მომხმარებლის სახელი უნდა იყოს 3-30 სიმბოლო (ასოები, ციფრები, _ და .)";
+const USERNAME_TAKEN_MESSAGE = "ეს მომხმარებლის სახელი დაკავებულია";
+
+// username სწორი ფორმატისაა და სისტემის დროებით სახელს არ ჰგავს
+const isValidUsernameFormat = (username) => USERNAME_REGEX.test(username) && !TEMP_USERNAME_REGEX.test(username);
+
+// დაკავებულია, თუ სხვა მომხმარებელს აქვს ან წაშლილი ანგარიშის არქივშია (login წაშლილი username-ით შესვლას კრძალავს)
+const isUsernameTaken = async (db, username, selfId) => {
+  const r = await db.query(
+    `SELECT (
+       EXISTS (SELECT 1 FROM users WHERE LOWER(username) = LOWER($1) AND id <> $2)
+       OR EXISTS (SELECT 1 FROM deleted_users WHERE LOWER(username) = LOWER($1))
+     ) AS taken`,
+    [username, selfId],
+  );
+  return r.rows[0]?.taken === true;
+};
+
+// GET /profile/check-username?username=...
+// ონბორდინგის პირველ ეტაპზე "გაგრძელებამდე" მოწმდება, თავისუფალია თუ არა სახელი.
+// საბოლოო გარანტია მაინც POST /profile/onboarding-ში unique ინდექსია (პარალელური მოთხოვნებისგან).
+export const checkUsername = async (req, res) => {
+  try {
+    const username = typeof req.query?.username === "string" ? req.query.username.trim() : "";
+    if (!isValidUsernameFormat(username)) {
+      return res.json({ available: false, reason: "invalid", message: USERNAME_FORMAT_MESSAGE });
+    }
+    const taken = await isUsernameTaken(pool, username, req.user.id);
+    if (taken) {
+      return res.json({ available: false, reason: "taken", message: USERNAME_TAKEN_MESSAGE });
+    }
+    return res.json({ available: true });
+  } catch (err) {
+    console.error("CHECK USERNAME ERROR:", err);
+    res.status(500).json({ message: "შემოწმება ვერ მოხერხდა" });
+  }
+};
+
+// POST /profile/onboarding
+// ონბორდინგის ბოლო ეტაპი: username + პროფილი + ფილტრები + ფოტოები (მინიმუმ 3) ერთი ატომარული მოთხოვნით.
+// მონაცემები მოდერაციაში ისევე გადადის, როგორც ჩვეულებრივი განახლებისას (pending_changes), ამიტომ
+// ადმინის ეკრანები და დამტკიცების ლოგიკა უცვლელია. ადმინის ანგარიში მაშინვე დამტკიცდება.
+export const completeOnboarding = async (req, res) => {
+  const userId = req.user.id;
+  const isAdmin = req.user.is_admin;
+
+  const username = typeof req.body?.username === "string" ? req.body.username.trim() : "";
+  if (!isValidUsernameFormat(username)) {
+    return res.status(400).json({ success: false, code: "USERNAME_INVALID", message: USERNAME_FORMAT_MESSAGE });
+  }
+
+  const known = await loadKnownPhotoUrls(userId);
+  const parsed = sanitizeProfileInput(req.body || {}, userId, known);
+  if (parsed.error) {
+    return res.status(400).json({ success: false, message: parsed.error });
+  }
+  const { fields, photos } = parsed;
+
+  const required = ["full_name", "birth_date", "gender", "looking_for", "min_age", "max_age", "search_radius"];
+  const missing = required.filter((k) => fields[k] === undefined);
+  if (missing.length > 0 || !photos) {
+    return res.status(400).json({
+      success: false,
+      code: "INCOMPLETE",
+      message: "ყველა ეტაპი უნდა იყოს შევსებული",
+    });
+  }
+
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+
+    const cur = await client.query("SELECT onboarding_done FROM users WHERE id = $1 FOR UPDATE", [userId]);
+    if (cur.rows.length === 0) {
+      await client.query("ROLLBACK");
+      return res.status(404).json({ success: false, message: "მომხმარებელი ვერ მოიძებნა" });
+    }
+    if (cur.rows[0].onboarding_done) {
+      await client.query("ROLLBACK");
+      return res.status(409).json({
+        success: false,
+        code: "ALREADY_ONBOARDED",
+        message: "პროფილი უკვე გაგზავნილია",
+      });
+    }
+
+    if (await isUsernameTaken(client, username, userId)) {
+      await client.query("ROLLBACK");
+      return res.status(409).json({ success: false, code: "USERNAME_TAKEN", message: USERNAME_TAKEN_MESSAGE });
+    }
+
+    let result;
+    if (isAdmin) {
+      // ადმინს დადასტურება არ სჭირდება: ყველაფერი პირდაპირ ინახება
+      const keys = Object.keys(fields);
+      const sets = keys.map((k, i) => `${k} = $${i + 3}`);
+      result = await client.query(
+        `UPDATE users SET username = $1, onboarding_done = true, ${sets.join(", ")},
+           status = 'approved', pending_changes = NULL, rejection_reasons = '{}'::jsonb
+         WHERE id = $2
+         RETURNING id, username, email, status, is_admin, onboarding_done`,
+        [username, userId, ...keys.map((k) => fields[k])],
+      );
+      await client.query("DELETE FROM photos WHERE user_id = $1", [userId]);
+      for (const p of photos) {
+        await client.query("INSERT INTO photos (user_id, image_url, position, is_main) VALUES ($1, $2, $3, $4)", [
+          userId,
+          p.image_url,
+          p.position,
+          p.is_main,
+        ]);
+      }
+    } else {
+      const draft = {};
+      for (const [k, v] of Object.entries(fields)) {
+        if (!FILTER_FIELDS.includes(k)) draft[k] = { old: null, new: v };
+      }
+      draft.photos = { old: [], new: photos };
+
+      result = await client.query(
+        `UPDATE users
+         SET username = $1,
+             onboarding_done = true,
+             looking_for = $2,
+             search_radius = $3,
+             min_age = $4,
+             max_age = $5,
+             status = 'pending',
+             pending_changes = $6,
+             rejection_reasons = '{}'::jsonb,
+             review_locked_by = NULL,
+             review_locked_at = NULL
+         WHERE id = $7
+         RETURNING id, username, email, status, is_admin, onboarding_done`,
+        [
+          username,
+          fields.looking_for,
+          fields.search_radius,
+          fields.min_age,
+          fields.max_age,
+          JSON.stringify(draft),
+          userId,
+        ],
+      );
+    }
+
+    await client.query("COMMIT");
+
+    if (!isAdmin) {
+      emitToAdmins("review_lock_changed", { userId, lockedBy: null, changed: true });
+      notifyAdmins(
+        "ახალი განაცხადი 📝",
+        `ახალმა მომხმარებელმა (${fields.full_name || username}) შეავსო პროფილი და ელოდება დადასტურებას.`,
+        { type: "PENDING_USER", userId },
+      );
+    }
+
+    const row = result.rows[0];
+    return res.status(200).json({
+      success: true,
+      data: {
+        id: row.id,
+        username: row.username,
+        status: row.status,
+        is_admin: row.is_admin,
+        is_complete: true,
+      },
+    });
+  } catch (error) {
+    await client.query("ROLLBACK").catch(() => {});
+    // პარალელური მოთხოვნით იგივე username-ის დაკავება: unique ინდექსი იჭერს
+    if (error.code === "23505") {
+      return res.status(409).json({ success: false, code: "USERNAME_TAKEN", message: USERNAME_TAKEN_MESSAGE });
+    }
+    console.error("ONBOARDING ERROR:", error);
+    res.status(500).json({ success: false, message: "პროფილის გაგზავნა ვერ მოხერხდა" });
+  } finally {
+    client.release();
+  }
+};
+
 export const getMe = async (req, res) => {
   try {
     const userId = req.user.id;
 
     const userResult = await pool.query(
-      "SELECT id, username, email, full_name, bio, gender, looking_for, city, age, birth_date, search_radius, min_age, max_age, interests, latitude, longitude, is_admin, status, rejection_reasons FROM users WHERE id=$1",
+      "SELECT id, username, email, full_name, bio, gender, looking_for, age, birth_date, search_radius, min_age, max_age, interests, latitude, longitude, is_admin, status, rejection_reasons, onboarding_done FROM users WHERE id=$1",
       [userId],
     );
 
@@ -385,8 +572,11 @@ export const getMe = async (req, res) => {
 
     // უარყოფილი განაცხადის "დრაფტი": მომხმარებელი settings-ში ხედავს იმას, რაც თვითონ გამოგზავნა
     // (წითელი ჩარჩოებით), ამიტომ მხოლოდ ხარვეზიანი ნაწილის შეცვლა სჭირდება.
+    // განხილვის მოლოდინში (pending) მყოფი მომხმარებელიც ხედავს იმას, რაც გაგზავნა, თორემ ახალ მომხმარებელს
+    // (რომლის მონაცემები დადასტურებამდე მხოლოდ pending_changes-შია) ცარიელი ფორმა დახვდებოდა.
+    // is_draft მხოლოდ უარყოფილზეა true: FE მას "გასასწორებელი" ბანერისთვის იყენებს.
     let isDraft = false;
-    if (user.status === "rejected") {
+    if (user.status === "rejected" || user.status === "pending") {
       const draftRes = await pool.query("SELECT pending_changes FROM users WHERE id = $1", [userId]);
       let changes = draftRes.rows[0]?.pending_changes;
       if (typeof changes === "string") {
@@ -410,27 +600,16 @@ export const getMe = async (req, res) => {
               is_main: (p.position ?? i) === 0,
             }));
         }
-        isDraft = true;
+        isDraft = user.status === "rejected";
       }
     }
 
-    const validation = {
-      hasFullName: !!user.full_name,
-      hasAge: !!(user.age || user.birth_date),
-      hasCity: !!user.city,
-      hasGender: !!user.gender,
-      hasBio: !!(user.bio && user.bio.trim().length >= 5),
-      hasPhotos: photos.length > 0,
-    };
-
-    const isComplete = Object.values(validation).every((val) => val === true);
-
+    // is_complete = ონბორდინგი გავლილია. აპის NavigationGuard სწორედ ამით წყვეტს, ონბორდინგზე გადაიყვანოს თუ არა.
     res.json({
       ...user,
       photos,
       is_draft: isDraft,
-      is_complete: isComplete,
-      profile_status: validation,
+      is_complete: !!user.onboarding_done,
     });
   } catch (err) {
     console.error("GET_ME ERROR:", err);
@@ -460,7 +639,7 @@ export const getDiscovery = async (req, res) => {
 
     const discoveryResult = await pool.query(
       `WITH filtered_users AS (
-          SELECT u.id, u.full_name, ${AGE_SQL} AS age, u.city, u.bio, u.interests,
+          SELECT u.id, u.full_name, ${AGE_SQL} AS age, u.bio, u.interests,
             (6371 * acos(
                 LEAST(1, GREATEST(-1,
                   cos(radians($2::float8)) * cos(radians(u.latitude::float8)) * cos(radians(u.longitude::float8) - radians($3::float8))
@@ -481,7 +660,7 @@ export const getDiscovery = async (req, res) => {
           AND NOT EXISTS (SELECT 1 FROM dislikes d WHERE d.from_user_id = $1 AND d.to_user_id = u.id)
           AND NOT EXISTS (SELECT 1 FROM blocks b WHERE (b.blocker_id = $1 AND b.blocked_id = u.id) OR (b.blocker_id = u.id AND b.blocked_id = $1))
       )
-      SELECT f.id, f.full_name, f.age, f.city, f.bio, f.interests,
+      SELECT f.id, f.full_name, f.age, f.bio, f.interests,
              GREATEST(1, CEIL(f.distance))::int AS distance,
              COALESCE(
                JSON_AGG(JSON_BUILD_OBJECT('image_url', p.image_url, 'position', p.position, 'is_main', p.is_main) ORDER BY p.position ASC)
@@ -490,7 +669,7 @@ export const getDiscovery = async (req, res) => {
       FROM filtered_users f
       LEFT JOIN photos p ON f.id = p.user_id
       WHERE f.distance <= $4
-      GROUP BY f.id, f.full_name, f.age, f.city, f.bio, f.interests, f.distance
+      GROUP BY f.id, f.full_name, f.age, f.bio, f.interests, f.distance
       ORDER BY f.distance ASC, f.id ASC
       LIMIT $8 OFFSET $9`,
       [userId, me.latitude, me.longitude, radius, minAge, maxAge, lookingFor, limit, offset, me.gender || null],
@@ -677,7 +856,7 @@ export const getUserProfile = async (req, res) => {
     }
 
     const userResult = await pool.query(
-      "SELECT id, username, full_name, bio, gender, city, age, interests FROM users WHERE id=$1",
+      "SELECT id, username, full_name, bio, gender, age, interests FROM users WHERE id=$1",
       [targetId],
     );
 

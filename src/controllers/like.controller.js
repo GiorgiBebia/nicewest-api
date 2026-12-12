@@ -236,7 +236,6 @@ export const getUsersWhoLikedMe = async (req, res) => {
         u.id,
         u.full_name,
         COALESCE(DATE_PART('year', AGE(CURRENT_DATE, u.birth_date))::int, u.age) AS age,
-        u.city,
         u.bio,
         u.interests,
         COALESCE(
@@ -254,7 +253,7 @@ export const getUsersWhoLikedMe = async (req, res) => {
         AND NOT EXISTS (SELECT 1 FROM likes x WHERE x.from_user_id = $1 AND x.to_user_id = u.id)
         AND NOT EXISTS (SELECT 1 FROM dislikes x WHERE x.from_user_id = $1 AND x.to_user_id = u.id)
         AND NOT EXISTS (SELECT 1 FROM blocks b WHERE (b.blocker_id = $1 AND b.blocked_id = u.id) OR (b.blocker_id = u.id AND b.blocked_id = $1))
-      GROUP BY u.id, u.full_name, u.age, u.city, u.bio, u.interests, l.created_at
+      GROUP BY u.id, u.full_name, u.age, u.bio, u.interests, l.created_at
       ORDER BY l.created_at DESC;
     `;
 
