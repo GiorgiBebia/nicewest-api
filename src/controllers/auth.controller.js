@@ -420,12 +420,24 @@ export const register = async (req, res) => {
 
     // --- 3. არსებული მომხმარებლის შემოწმება ---
     const existing = await pool.query(
-      "SELECT id FROM users WHERE LOWER(email) = LOWER($1)",
+      "SELECT id, onboarding_done, is_banned FROM users WHERE LOWER(email) = LOWER($1)",
       [emailTrim],
     );
 
     if (existing.rows.length > 0) {
-      return res.status(400).json({ message: "ეს Email უკვე გამოყენებულია" });
+      const found = existing.rows[0];
+      if (found.is_banned) {
+        return res
+          .status(403)
+          .json({ message: "თქვენი ანგარიში დაბლოკილია", code: "BANNED" });
+      }
+      // ონბორდინგ-დაუსრულებელი ანგარიში (მომხმარებელმა ელფოსტა დაადასტურა, მაგრამ პროფილი არ შეუვსია)
+      // ხელახალი რეგისტრაციის საშუალებას არ ბლოკავს: ელფოსტის კოდის დადასტურება იმავე მფლობელობას ამტკიცებს,
+      // ამიტომ verify-ზე ახალი პაროლი ძველ ანგარიშს მიენიჭება. Google-ის გზით ასეთი ანგარიში არ უნდა ჩანდეს
+      // (socialLogin ათავსებს არსებულ მომხმარებელს), ამიტომ იქ ბლოკი რჩება.
+      if (found.onboarding_done || verifiedByGoogle) {
+        return res.status(400).json({ message: "ეს Email უკვე გამოყენებულია" });
+      }
     }
 
     const hash = password ? await bcrypt.hash(password, 10) : null;
@@ -814,26 +826,47 @@ export const verifyRegistration = async (req, res) => {
       return res.status(400).json(codeFailureResponse({ reason: "expired" }));
     }
 
-    // კოდის გაგზავნიდან ამ წუთამდე სხვას შეიძლებოდა დაეკავებინა ეს email
+    // კოდის გაგზავნიდან ამ წუთამდე ამ ელფოსტაზე ანგარიში შეიძლებოდა უკვე შექმნილიყო
     const existing = await pool.query(
-      "SELECT id FROM users WHERE LOWER(email) = LOWER($1)",
+      "SELECT id, username, email, onboarding_done, is_banned FROM users WHERE LOWER(email) = LOWER($1)",
       [email],
     );
-    if (existing.rows.length > 0) {
-      return res.status(400).json({
-        message: "ეს Email უკვე გამოყენებულია. გთხოვთ თავიდან სცადოთ.",
-        code: "ALREADY_TAKEN",
-      });
-    }
 
     let newUser;
+    if (existing.rows.length > 0) {
+      const found = existing.rows[0];
+      if (found.is_banned) {
+        return res
+          .status(403)
+          .json({ message: "თქვენი ანგარიში დაბლოკილია", code: "BANNED" });
+      }
+      if (found.onboarding_done) {
+        return res.status(400).json({
+          message: "ეს Email უკვე გამოყენებულია. გთხოვთ თავიდან სცადოთ.",
+          code: "ALREADY_TAKEN",
+        });
+      }
+      // ონბორდინგ-დაუსრულებელი ანგარიში: ელფოსტა ახლახან დადასტურდა, ამიტომ ახალ პაროლს ვანიჭებთ
+      // და მომხმარებელი ონბორდინგს განაგრძობს (ძველი სესიები უქმდება)
+      await pool.query("UPDATE users SET password_hash = $1 WHERE id = $2", [
+        p.passwordHash,
+        found.id,
+      ]);
+      await pool.query("DELETE FROM user_refresh_tokens WHERE user_id = $1", [
+        found.id,
+      ]);
+      newUser = found;
+    }
+
     try {
-      newUser = await insertUser({
-        email,
-        hash: p.passwordHash,
-        latitude: p.latitude,
-        longitude: p.longitude,
-      });
+      if (!newUser) {
+        newUser = await insertUser({
+          email,
+          hash: p.passwordHash,
+          latitude: p.latitude,
+          longitude: p.longitude,
+        });
+      }
     } catch (err) {
       if (err.code === "23505") {
         return res.status(400).json({
