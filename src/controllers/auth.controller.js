@@ -47,6 +47,9 @@ const googleClient = new OAuth2Client();
 
 const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const REFRESH_DAYS = 30;
+// refresh token rotation: ძველი token-ის განმეორებით გამოჩენა ამ ხნის განმავლობაში უწყინარად ითვლება
+// (მაგ. პასუხი ქსელში დაიკარგა და აპი იმავე ძველ token-ს ხელახლა აგზავნის). მერე კი ეს ქურდობად ითვლება.
+const REFRESH_REUSE_GRACE_SECONDS = 120;
 
 // Google idToken-ის რეალური გადამოწმება. კლიენტის გამოგზავნილ email-ს არასდროს ვენდობით.
 // აბრუნებს { email, name } ან null-ს.
@@ -79,9 +82,12 @@ const generateTokens = (user) => {
     JWT_SECRET,
     { expiresIn: "15m" },
   );
-  const refreshToken = jwt.sign({ id: user.id }, JWT_REFRESH_SECRET, {
-    expiresIn: `${REFRESH_DAYS}d`,
-  });
+  // jti: ორი refresh token, რომელიც ერთსა და იმავე წამში გაიცა, მაინც განსხვავებული უნდა იყოს
+  const refreshToken = jwt.sign(
+    { id: user.id, jti: crypto.randomUUID() },
+    JWT_REFRESH_SECRET,
+    { expiresIn: `${REFRESH_DAYS}d` },
+  );
 
   return { accessToken, refreshToken };
 };
@@ -656,22 +662,16 @@ export const socialLogin = async (req, res) => {
   }
 };
 
+// refresh token rotation: ყოველ refresh-ზე გაიცემა ახალი refresh token, ძველი კი "prev_token"-ში გადადის.
+// ძველის განმეორებით გამოჩენა grace ვადის შემდეგ = ქურდობის ნიშანი: ამ მომხმარებლის ყველა სესია უქმდება.
 export const refresh = async (req, res) => {
   try {
-    const { refreshToken } = req.body;
+    const { refreshToken } = req.body || {};
     if (!refreshToken || typeof refreshToken !== "string")
       return res.status(401).json({ message: "No Refresh Token" });
 
     const decoded = jwt.verify(refreshToken, JWT_REFRESH_SECRET);
-
-    const dbTokenResult = await pool.query(
-      "SELECT id FROM user_refresh_tokens WHERE token = $1 AND user_id = $2 AND expires_at > NOW()",
-      [hashToken(refreshToken), decoded.id],
-    );
-
-    if (dbTokenResult.rows.length === 0) {
-      return res.status(403).json({ message: "Invalid Refresh Token" });
-    }
+    const oldHash = hashToken(refreshToken);
 
     const userResult = await pool.query(
       "SELECT id, username, is_banned FROM users WHERE id = $1",
@@ -687,13 +687,49 @@ export const refresh = async (req, res) => {
         .json({ message: "თქვენი ანგარიში დაბლოკილია", code: "BANNED" });
     }
 
-    const newAccessToken = jwt.sign(
-      { id: user.id, username: user.username },
-      JWT_SECRET,
-      { expiresIn: "15m" },
+    const { accessToken, refreshToken: newRefreshToken } = generateTokens(user);
+
+    // ერთი ატომური UPDATE: მიმდინარე token-იც მიიღება, და ახლახან (grace ვადაში) ნაცვლებულიც
+    const rotated = await pool.query(
+      `UPDATE user_refresh_tokens
+          SET prev_token = token,
+              token = $1,
+              rotated_at = NOW(),
+              expires_at = $2
+        WHERE user_id = $3
+          AND expires_at > NOW()
+          AND (
+            token = $4
+            OR (prev_token = $4 AND rotated_at > NOW() - ($5::int * INTERVAL '1 second'))
+          )
+        RETURNING id`,
+      [
+        hashToken(newRefreshToken),
+        new Date(Date.now() + REFRESH_DAYS * 24 * 60 * 60 * 1000),
+        user.id,
+        oldHash,
+        REFRESH_REUSE_GRACE_SECONDS,
+      ],
     );
 
-    res.json({ accessToken: newAccessToken });
+    if (rotated.rowCount === 0) {
+      const reused = await pool.query(
+        "SELECT id FROM user_refresh_tokens WHERE user_id = $1 AND prev_token = $2 LIMIT 1",
+        [user.id, oldHash],
+      );
+      if (reused.rowCount > 0) {
+        await pool.query("DELETE FROM user_refresh_tokens WHERE user_id = $1", [
+          user.id,
+        ]);
+        console.warn(`REFRESH TOKEN REUSE DETECTED: user ${user.id}, ყველა სესია გაუქმდა`);
+        return res
+          .status(403)
+          .json({ message: "სესია გაუქმებულია, შედით თავიდან", code: "TOKEN_REUSE" });
+      }
+      return res.status(403).json({ message: "Invalid Refresh Token" });
+    }
+
+    res.json({ accessToken, refreshToken: newRefreshToken });
   } catch (e) {
     console.error("REFRESH ERROR:", e.message);
     res.status(403).json({ message: "Expired or Invalid Refresh Token" });
@@ -713,7 +749,7 @@ export const logout = async (req, res) => {
         userId = jwt.decode(refreshToken)?.id ?? null;
       }
       const del = await pool.query(
-        "DELETE FROM user_refresh_tokens WHERE token = $1",
+        "DELETE FROM user_refresh_tokens WHERE token = $1 OR prev_token = $1",
         [hashToken(refreshToken)],
       );
       // push ტოკენს ვშლით მხოლოდ მაშინ, როცა ტოკენი რეალურად ჩვენი იყო
