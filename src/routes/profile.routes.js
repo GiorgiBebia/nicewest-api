@@ -17,7 +17,11 @@ import {
   setLanguage,
 } from "../controllers/profile.controller.js";
 import { authMiddleware } from "../middleware/auth.middleware.js";
-import { messageLimiter, uploadLimiter, usernameCheckLimiter } from "../middleware/rateLimit.middleware.js";
+import {
+  messageLimiter,
+  uploadLimiter,
+  usernameCheckLimiter,
+} from "../middleware/rateLimit.middleware.js";
 
 const router = express.Router();
 

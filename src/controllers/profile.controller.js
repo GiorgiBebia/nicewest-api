@@ -31,13 +31,23 @@ const cleanText = (value, max) => {
   return String(value).trim().slice(0, max);
 };
 
+// ასაკი დაბადების თარიღიდან (YYYY-MM-DD). სერვერი UTC-შია, მომხმარებელი კი სხვა დროის სარტყელში: საღამოს/ღამით
+// მისი "დღეს" სერვერისთვის ჯერ გუშინაა და 18 წელს დღეს შესრულებული ადამიანი 17-ად ჩაითვლებოდა.
+// ამიტომ "დღევანდელ თარიღად" ვიღებთ დედამიწის ყველაზე წინ მყოფ სარტყელს (UTC+14): ვინც სადმე უკვე 18-ის არის, დაიშვება.
+const AGE_CHECK_TZ_OFFSET_MS = 14 * 60 * 60 * 1000;
 const ageFromBirthDate = (birthDate) => {
-  const d = new Date(birthDate);
-  if (Number.isNaN(d.getTime())) return null;
-  const now = new Date();
-  let age = now.getFullYear() - d.getFullYear();
-  const m = now.getMonth() - d.getMonth();
-  if (m < 0 || (m === 0 && now.getDate() < d.getDate())) age--;
+  const match = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(birthDate ?? ""));
+  if (!match) return null;
+  const y = Number(match[1]);
+  const m = Number(match[2]);
+  const d = Number(match[3]);
+  const check = new Date(Date.UTC(y, m - 1, d));
+  if (check.getUTCFullYear() !== y || check.getUTCMonth() !== m - 1 || check.getUTCDate() !== d) return null;
+
+  const now = new Date(Date.now() + AGE_CHECK_TZ_OFFSET_MS);
+  let age = now.getUTCFullYear() - y;
+  const monthDiff = now.getUTCMonth() + 1 - m;
+  if (monthDiff < 0 || (monthDiff === 0 && now.getUTCDate() < d)) age--;
   return age;
 };
 
