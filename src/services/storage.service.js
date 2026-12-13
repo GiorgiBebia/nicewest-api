@@ -22,9 +22,11 @@ const getClient = () => {
   return client;
 };
 
-// ერთჯერადი ატვირთვის ბილეთი კონკრეტულ ფაილზე: {userId}/{დრო}_{ინდექსი}_{random}.{ext}
+// ერთჯერადი ატვირთვის ბილეთი კონკრეტულ ფაილზე: {userId}/{UUID}.{ext}
+// სახელი სრულად შემთხვევითია (UUID v4, 122 ბიტი), ამიტომ ბმულის გამოცნობა შეუძლებელია.
+// ფოტოს რიგი (index) ფაილის სახელზე არ არის დამოკიდებული: ის ბაზაში position ველშია.
 export const createPhotoUploadTarget = async (userId, index, ext) => {
-  const path = `${userId}/${Date.now()}_${index}_${crypto.randomBytes(4).toString("hex")}.${ext}`;
+  const path = `${userId}/${crypto.randomUUID()}.${ext}`;
   const bucket = getClient().storage.from(PHOTO_BUCKET);
 
   const { data, error } = await bucket.createSignedUploadUrl(path);
